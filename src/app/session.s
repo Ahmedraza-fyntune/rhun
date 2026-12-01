@@ -653,6 +653,7 @@ FN session_save
     jnz 4f
     lea rsi, [rip + .Lempty]
 4:  call file_write_all
+    call recovery_save_now
 9:  EPILOGUE
 
 # session_restore(): reopen the files of the last session of this project
@@ -662,11 +663,11 @@ FN session_restore
     je 9f
     call session_file
     test rax, rax
-    jz 9f
+    jz 91f
     mov rdi, rax
     call file_read_all
     test rax, rax
-    jz 9f
+    jz 91f
     mov r12, rax
     mov r13, rdx
     mov qword ptr [rsp], 0      # the active tab's document (pinning moves tabs)
@@ -763,12 +764,13 @@ FN session_restore
     call mem_free
     mov rdi, [rsp]
     test rdi, rdi
-    jz 9f
+    jz 91f
     call doc_tab
     test rax, rax
-    js 9f
+    js 91f
     mov rdi, rax
     call app_activate_tab
+91: call recovery_restore
 9:  EPILOGUE
 
 .section .rodata

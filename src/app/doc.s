@@ -1529,6 +1529,7 @@ FN doc_save
     # Save As can create a directory that did not exist when the path was assigned.
     mov rdi, rbx
     call watch_doc
+    call recovery_save_now
 7:  mov rax, r12
     EPILOGUE
 .Lds_nopath:

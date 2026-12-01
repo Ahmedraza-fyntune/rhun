@@ -450,7 +450,9 @@ switch_continue:
     test eax, eax
     jnz 9f
     mov dword ptr [rip + switch_pending], 0
+    mov dword ptr [rip + rec_suppress], 1
     call close_tabs_now
+    mov dword ptr [rip + rec_suppress], 0
     call closed_clear           # the last project's tabs are not this one's to reopen
     mov byte ptr [rip + g_explorer_dir], 0
     mov byte ptr [rip + g_explorer_target], 0
@@ -1534,7 +1536,10 @@ FN app_close_tab_now
 .Lclose_focus_restored:
     call app_sync_doc
     call app_update_title
-    EPILOGUE
+    cmp dword ptr [rip + rec_suppress], 0
+    jne 71f
+    call recovery_save_now
+71: EPILOGUE
 
 # app_close_tab(i): ask when modified
 FN app_close_tab
@@ -3051,6 +3056,7 @@ timeout_fns:
     .quad ai_timeout
     .quad tools_timeout         # AI: tool calls waiting for the user (tools.s)
     .quad autosave_timeout
+    .quad recovery_timeout
     .quad watch_timeout
     .quad tip_timeout
     .quad palette_timeout
@@ -3116,6 +3122,7 @@ FN app_tick
     call ai_tick
     call tools_tick             # AI: tool calls waiting for the user's answer (tools.s)
     call autosave_tick
+    call recovery_tick
     call palette_tick
     call editor_tick
     call ext_tick
