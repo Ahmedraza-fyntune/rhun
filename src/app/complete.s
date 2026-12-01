@@ -4,8 +4,8 @@
 # only change state here: whatever has to be sent goes out from the frame (complete_draw) or the
 # tick, never from complete_reply.
 .include "rhun.inc"
+.include "app/complete.inc"
 
-.equ CP_CHOICES, 1
 .equ CP_SHOW, 50                # items kept after filtering, best first
 .equ CP_ROWS, 10                # rows the list shows at once
 .equ CP_TYPED_MS, 150           # the pause after typing in a word before the list is asked for
@@ -19,38 +19,6 @@
 .equ DOC_LINES_MAX, 14          # the documentation beside the list
 .equ SG_LINES_MAX, 6            # the signature's documentation
 
-# an item of the list
-STRUCT
-F CI_ext, 8                     # EXT* that gave it
-F CI_o1, 8                      # the range it replaces, byte offsets, as it was asked for
-F CI_o2, 8
-F CI_req, 8                     # the cursor when it was asked for: o2 past it moves with typing
-F CI_off, 8                     # its bytes in cp_bytes: label, insert, detail, extra
-F CI_llen, 4
-F CI_ilen, 4
-F CI_dlen, 4
-F CI_xlen, 4
-F CI_kind, 4
-F CI_flags, 4                   # CF_*: what its complete-items records say
-F CI_serial, 4                  # unique for the session: a resolve answer finds its item by it
-F CI_pad, 4
-F CI_r2, 8                      # the replace range's end (as CI_o2; it starts at CI_o1), or -1
-F CI_ver, 8                     # the document's version the list was asked at
-ENDSTRUCT CI_SIZE
-# complete-items (docs/extensions/v1.1.md): an item's flags from its EXTRA records
-.equ CF_PRESELECT, 1
-.equ CF_DEPRECATED, 2
-.equ CF_ADJUST, 4               # later lines of INSERT get the insertion line's indentation
-.equ CF_AFTER_SIG, 8            # signature help after accepting
-.equ CF_AFTER_COMPLETE, 16      # a new list after accepting
-.equ CF_RESOLVE, 32             # it has resolve data
-.equ CF_RESOLVE_EDITS, 64       # its resolve answer may add edits: accepting waits for it
-.equ CF_RESOLVED, 128           # its resolve answer came (or failed)
-.equ CF_REPLACE, 256            # a replace range
-.equ CF_FILTER, 512             # a filter text
-.equ CF_RESOLVING, 1024         # its resolve request is out
-.equ CF_COMMIT, 2048            # commit characters
-.equ CF_SUFFIX, 4096
 .equ CP_RESOLVE_MS, 60          # the pause after a selection before its item is resolved
 .equ CP_WAIT_MS, 500            # how long accepting waits for a resolve that may add edits
 
@@ -75,8 +43,8 @@ cp_hover: .long -1              # the row under the pointer
 
 .bss
 .p2align 3
-cp_source: .long 0              # 0 providers, CP_CHOICES native literal values
-.globl cp_open, sg_open
+.globl cp_source, cp_open, sg_open, cp_doc, cp_start, cp_nshown, cp_items, cp_bytes, cp_qlen
+cp_source: .long 0              # 0 providers, CP_CHOICES native literal values, CP_WORDS doc words
 cp_open: .long 0                # 0 closed, 1 asked, 2 items to show
 cp_session: .long 0             # each new list: answers for an older one are dropped
 cp_doc: .quad 0                 # the session's DOC* and its id (a freed DOC's address can return)
@@ -154,6 +122,7 @@ ps_req: .quad 0                 # its cursor offset, for mapping positions back 
 # ---------------- helpers ----------------
 
 # is_word(byte) -> eax 1 for a letter, a digit, _ or a byte of a multibyte character
+.globl is_word
 is_word:
     cmp edi, 0x80
     jae 1f
@@ -516,10 +485,15 @@ cp_begin:
     call ask
     test eax, eax
     jnz 9f
-    call cp_close               # nobody to ask
+    test r12d, r12d
+    jnz 8f
+    call wc_populate            # no provider matched: fall back to document words
+    jmp 9f
+8:  call cp_close               # nobody to ask
 9:  EPILOGUE
 
 # cp_close(): the list goes; requests still out are cancelled
+.globl cp_close
 cp_close:
     push rbx
     mov dword ptr [rip + cp_open], 0
@@ -559,12 +533,13 @@ FN complete_typed
     cmp qword ptr [rbx + DOC_selections], 0
     jne 9f                      # several selections: no automatic completion (multi-cursor)
     call providers_any
-    test eax, eax
-    jz 9f
+    mov r13d, eax
+    test r13d, r13d
+    jz 0f
     # signature help: one of its triggers asks
     mov edi, r12d
     call sig_trigger
-    # completion: a word grows, a trigger character starts a list, anything else ends it
+0:  # completion: a word grows, a trigger character starts a list, anything else ends it
     cmp r12d, 0x80
     jae 1f
     mov edi, r12d
@@ -584,7 +559,9 @@ FN complete_typed
     add rax, CP_TYPED_MS
     mov [rip + cp_due], rax
     jmp 9f
-3:  lea rdi, [rip + .Lk_trigger]
+3:  test r13d, r13d
+    jz 9f
+    lea rdi, [rip + .Lk_trigger]
     mov esi, r12d
     mov edx, 1
     call cp_begin
@@ -1485,6 +1462,7 @@ query_for:
     ret
 
 # cp_filter(): cp_shown from the items that match what was typed in the word, best first
+.globl cp_filter
 cp_filter:
     PROLOGUE 32
     mov qword ptr [rip + cp_qo1], -1
@@ -1505,14 +1483,34 @@ cp_filter:
     call query_for
     mov rdi, r12
     call item_match_text        # complete-items: its filter text, else its label
+    cmp dword ptr [rip + cp_source], CP_WORDS
+    jne 2f
+    cmp rdx, [rip + cp_qlen]
+    jne 2f
+    test rdx, rdx
+    jz 2f
+    mov [rsp + 8], rax
+    mov [rsp + 16], rdx
     mov rdi, rax
+    lea rsi, [rip + cp_q]
+    call memeq
+    test eax, eax
+    jnz .Lcf_next               # avoid suggesting the exact word being typed
+    mov rax, [rsp + 8]
+    mov rdx, [rsp + 16]
+2:  mov rdi, rax
     mov rsi, rdx
     lea rdx, [rip + cp_q]
     mov rcx, [rip + cp_qlen]
     call fuzzy
     test eax, eax
     js .Lcf_next
-    # into the best CP_SHOW, after those that score as high (the providers' order stays)
+    cmp dword ptr [rip + cp_source], CP_WORDS
+    jne 21f
+    test dword ptr [r12 + CI_flags], CF_WC_BEFORE
+    jz 21f
+    add eax, 20                 # prioritize words that already appeared before the cursor
+21: # into the best CP_SHOW, after those that score as high (the providers' order stays)
     mov r13d, eax
     xor ecx, ecx
 3:  cmp ecx, [rip + cp_nshown]
@@ -2261,11 +2259,13 @@ cp_accept_ci:
     mov eax, [r12 + CI_ilen]
     mov [rsp + 136], rax        # the text's length (adjust may change it)
     mov qword ptr [rsp + 144], 0    # the indentation adjust adds to each later line
+    cmp dword ptr [rip + cp_source], CP_WORDS
+    je 0f
     mov rdi, [r12 + CI_ext]
     call ext_is_visible
     test eax, eax
     jz 8f
-    call focused_doc
+0:  call focused_doc
     test rax, rax
     jz 8f
     mov rbx, rax
@@ -2351,6 +2351,8 @@ cp_accept_ci:
     add rax, rcx
     mov [rip + ps_end], rax
     mov rax, [r12 + CI_ext]
+    test rax, rax
+    jz .Lcpa_no_fields
     FEAT_TEST rax, FEAT_SNIPPETS
     jz .Lcpa_no_fields
     mov rdi, [rsp + 64]
